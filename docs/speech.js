@@ -172,7 +172,7 @@
       return (t && rec.map[T.speechKey(t)]) || null;
     }
     function pickEngine() {
-      if (recFile(st.pos)) return 'rec';
+      if (recFile(st.pos)) return 'rec';   // also for a block marked 'skip', which that engine passes over
       if (wanted() === 'device' && deviceUsable()) return 'device';
       if (claudeUsable()) return 'claude';
       if (tts.state === 'pending') return 'wait';
@@ -209,6 +209,7 @@
         if (!ln) { playerFinished('rec'); return; }
         var file = recFile(ln);
         if (!file) { this.handOver(ln, pos); return; }
+        if (file === 'skip') { this.start({ ci: ln.ci, bi: ln.bi + 1, k: 0 }); return; }   // a list of sources: not read
         this.pos = { ci: ln.ci, bi: ln.bi, k: 0 };
         var a = this.a || (this.a = new root.Audio());
         a.onplaying = function () { if (g === self.gen) engineSpeaking('rec'); };
@@ -220,7 +221,7 @@
         this.go(g);
         var nx = firstLine({ ci: ln.ci, bi: ln.bi + 1, k: 0 }, opt.deviceChunk);
         var nf = nx && recFile(nx);
-        if (nf) root.fetch('audio/' + nf).catch(noop);   // the next paragraph, ready in time
+        if (nf && nf !== 'skip') root.fetch('audio/' + nf).catch(noop);   // the next paragraph, ready in time
       },
       go: function (g) {
         var self = this;

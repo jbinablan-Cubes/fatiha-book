@@ -1,5 +1,5 @@
 /* Service worker for the Fatiha book: keeps the whole book on the phone so that it opens without a connection. */
-var CACHE = 'fatiha-book-3c4762da59aa';
+var CACHE = 'fatiha-book-429978ddcb2f';
 var FILES = ["./", "index.html", "app.css", "text.js", "speech.js", "app.js", "book.json", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
 // A recording is fetched whole once, kept, and served in the byte ranges the player asks for.
 function audio(req, href) {
