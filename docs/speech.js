@@ -163,7 +163,16 @@
       var v = String(settings().voice || '');
       return v.indexOf('device') === 0 ? 'device' : 'auto';
     }
+    function recFile(pos) {
+      if (!rec.map || rec.off || !pos) return null;
+      var bk = book();
+      var b = bk[pos.ci] && bk[pos.ci].blocks[pos.bi];
+      if (!b) return null;
+      var t = T.blockSpeech(b, b.y === 'tr' ? headersOf(pos.ci, pos.bi) : null, {});
+      return (t && rec.map[T.speechKey(t)]) || null;
+    }
     function pickEngine() {
+      if (recFile(st.pos)) return 'rec';
       if (wanted() === 'device' && deviceUsable()) return 'device';
       if (claudeUsable()) return 'claude';
       if (tts.state === 'pending') return 'wait';
@@ -171,7 +180,7 @@
       return null;
     }
     function emitVoices() {
-      emit('voices', { ready: claudeUsable() || deviceUsable() ? 'ready' : (tts.state === 'pending' ? 'pending' : 'none') });
+      emit('voices', { ready: rec.map || claudeUsable() || deviceUsable() ? 'ready' : (tts.state === 'pending' ? 'pending' : 'none') });
     }
     function helpReason() {
       if (dev.exists && dev.listed && !dev.arabic.length) return 'no-arabic-voice';
@@ -179,6 +188,78 @@
       if (tts.state === 'refused') return 'claude-off';
       return 'no-engine';
     }
+
+    // ------------------------------------------------------------ engine 0: recorded narration, one file per block
+    // audio/index.json maps the spoken text of a block (T.speechKey) to its file, so a block whose
+    // text was changed after the recording is read by the next engine instead of the old recording.
+    var rec = {
+      map: null, off: false, a: null, gen: 0, pos: null,
+      load: function () {
+        var self = this;
+        if (!root.document.querySelector('meta[name="fatiha-audio"]')) return;   // this copy has no recordings
+        if (typeof root.fetch !== 'function' || typeof root.Audio !== 'function' || !/^https?:/.test(String(root.location && root.location.protocol))) return;
+        root.fetch('audio/index.json').then(function (r) { return r.ok ? r.json() : null; }).then(function (m) {
+          if (m && m.files) { self.map = m.files; emitVoices(); }
+        }).catch(noop);
+      },
+      start: function (pos) {
+        var self = this;
+        var g = ++this.gen;
+        var ln = firstLine({ ci: pos.ci, bi: pos.bi, k: 0 }, opt.deviceChunk);
+        if (!ln) { playerFinished('rec'); return; }
+        var file = recFile(ln);
+        if (!file) { this.handOver(ln, pos); return; }
+        this.pos = { ci: ln.ci, bi: ln.bi, k: 0 };
+        var a = this.a || (this.a = new root.Audio());
+        a.onplaying = function () { if (g === self.gen) engineSpeaking('rec'); };
+        a.onended = function () { if (g === self.gen) self.start({ ci: ln.ci, bi: ln.bi + 1, k: 0 }); };
+        a.onerror = function () { if (g === self.gen) { self.gen++; self.fail('file'); } };
+        announce(ln);
+        a.src = 'audio/' + file;
+        a.playbackRate = a.defaultPlaybackRate = rate();
+        this.go(g);
+        var nx = firstLine({ ci: ln.ci, bi: ln.bi + 1, k: 0 }, opt.deviceChunk);
+        var nf = nx && recFile(nx);
+        if (nf) root.fetch('audio/' + nf).catch(noop);   // the next paragraph, ready in time
+      },
+      go: function (g) {
+        var self = this;
+        var p = this.a.play();
+        if (p && p.catch) p.catch(function (e) {
+          if (g !== self.gen || (e && e.name === 'AbortError')) return;
+          if (e && e.name === 'NotAllowedError') { enginePaused('rec'); emit('notice', { text: 'اضغط «تشغيل» لبدء القراءة.' }); return; }
+          self.gen++;
+          self.fail(String((e && e.name) || 'play'));
+        });
+      },
+      fail: function (code) {
+        note('recording failed: ' + code);
+        if (claudeUsable() || deviceUsable()) { this.off = true; begin(); return; }
+        enginePaused('rec');
+        emit('notice', { text: 'تعذّر تحميل التسجيل. تأكد من الإنترنت، ثم اضغط «تشغيل».' });
+      },
+      // The next block has no recording: another voice goes on from there, or the reading ends politely.
+      handOver: function (ln, from) {
+        if (claudeUsable() || deviceUsable() || tts.state === 'pending') {
+          st.pos = { ci: ln.ci, bi: ln.bi, k: 0 };
+          begin();
+          return;
+        }
+        st.engine = null;
+        st.pos = null;
+        lastLine = null;
+        setStatus('idle');
+        emit('notice', { text: 'انتهى الجزء المسجّل بالصوت. يمكنك متابعة القراءة.' });
+      },
+      pause: function () { if (this.a) this.a.pause(); },
+      resume: function () {
+        if (this.a && this.a.src && !this.a.error && this.pos && st.pos && this.pos.ci === st.pos.ci && this.pos.bi === st.pos.bi) this.go(this.gen);
+        else this.start(st.pos);
+      },
+      seek: function (pos) { this.stop(); this.pos = null; },
+      stop: function () { this.gen++; if (this.a) this.a.pause(); },
+      setRate: function (r) { if (this.a) this.a.playbackRate = this.a.defaultPlaybackRate = r; }
+    };
 
     // ------------------------------------------------------------ engine 1: the Claude voice (tts capability)
     var claude = {
@@ -513,6 +594,12 @@
         var ln = firstLine(this.pos, opt.deviceChunk);
         if (!ln) { this.active = false; playerFinished('device'); return; }
         this.pos = { ci: ln.ci, bi: ln.bi, k: ln.k };
+        if (ln.k === 0 && st.engine === 'device' && recFile(ln)) {   // this block was recorded: play that
+          this.active = false;
+          st.pos = { ci: ln.ci, bi: ln.bi, k: 0 };
+          run('rec');
+          return;
+        }
         var u = new root.SpeechSynthesisUtterance(ln.text);
         var v = this.pickVoice();
         if (v) {
@@ -627,7 +714,7 @@
         if (silent && Date.now() - this.spokeAt > 1500) this.start(this.pos);
       }
     };
-    var engines = { claude: claude, device: device };
+    var engines = { rec: rec, claude: claude, device: device };
 
     function refreshVoices() {
       if (!dev.exists) return;
@@ -706,6 +793,7 @@
     // ------------------------------------------------------------ starting and stopping
     function stopEngines() {
       clearTimeout(waitTimer);
+      rec.stop();
       claude.stop();
       device.stop();
     }
@@ -742,7 +830,7 @@
       lastLine = null;
       announce(pos);
       if (st.status === 'playing' || st.status === 'preparing') {
-        if (st.engine) engines[st.engine].start(st.pos); else begin();
+        if (st.engine && pickEngine() === st.engine) engines[st.engine].start(st.pos); else { stopEngines(); begin(); }
       } else if (st.status === 'paused' && st.engine) {
         engines[st.engine].seek(st.pos);
       }
@@ -753,10 +841,11 @@
     function restart(pos) {
       clearTimeout(waitTimer);
       waitDeadline = 0;
-      if (pickEngine() !== 'claude') claude.stop();
+      rec.stop();
       device.stop();
       lastLine = null;
       announce(pos);
+      if (pickEngine() !== 'claude') claude.stop();
       begin();
     }
 
@@ -812,6 +901,7 @@
       },
       // The reader chose another voice: read the current block again with it.
       setVoice: function () {
+        rec.off = !!String(settings().voice || '');   // a voice chosen by hand replaces the recording
         emitVoices();
         if (st.status === 'idle' || !st.pos) return;
         var pos = currentBlock();
@@ -841,7 +931,7 @@
         return (st.engine || pickEngine()) === 'claude';
       },
       voiceOptions: function () {
-        var groups = [{ label: '', items: [{ value: '', label: 'الصوت الافتراضي' }] }];
+        var groups = [{ label: '', items: [{ value: '', label: rec.map ? 'الصوت المسجّل حيث وُجد' : 'الصوت الافتراضي' }] }];
         var items = [];
         var i;
         if (tts.state === 'ready') {
@@ -915,6 +1005,7 @@
       });
     } catch (e) { /* no document */ }
     emitVoices();
+    rec.load();
 
     return api;
   }

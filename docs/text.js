@@ -165,6 +165,18 @@
     return /[\p{L}\p{N}]/u.test(s) ? s : '';
   };
 
+  // Short key of a spoken text, used to find its recording: letters only, so tashkeel may change.
+  T.speechKey = function (s) {
+    s = String(s).replace(/[^\u0621-\u063A\u0641-\u064A0-9A-Za-z]/g, '');
+    var a = 0x811c9dc5, b = 5381;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      a = Math.imul(a ^ c, 16777619) >>> 0;
+      b = (Math.imul(b, 33) + c) >>> 0;
+    }
+    return a.toString(36) + '-' + b.toString(36);
+  };
+
   // Text the voice reads for one block. headers: cells of the table's header row.
   T.blockSpeech = function (b, headers, opt) {
     var s = '';
